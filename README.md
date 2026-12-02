@@ -314,7 +314,7 @@ is logged as an empty object.
 |------------------------------------|-----------------------------------------------------------------------------------------|
 | `WithAllowFields(paths...)`        | Logs the fields with their real values.                                                 |
 | `WithRedactor(path, redactor)`     | Redacts the field with the given [redactor](#redactors) instead of the default one.     |
-| `WithHiddenField(paths...)`        | Removes the fields from the log.                                                        |
+| `WithHiddenField(paths...)`        | Removes the fields from the log. A path to a nested struct or map removes all of it.    |
 | `WithUndocumentedFields(include)`  | Logs, redacted, the fields that no option names and no `redact` tag marks. Off by default. |
 | `FieldNameExtractor(fn)`           | Replaces the function that names struct fields. The default is `DefaultNameExtractor`.  |
 
@@ -324,29 +324,44 @@ Each field has a single setting. When several options name the same path, the la
 
 Options identify a field by its path: the names of the fields leading to it, joined with dots. The names are the same
 keys you see in the log. `DefaultNameExtractor` picks, in this order: the name in the `redact` tag, the name in the
-`json` tag, the Go field name. Map keys are used as they are.
+`json` tag, the Go field name. Map keys are used as they are. Pointers and interfaces add nothing to the path.
 
 ```go
 type Customer struct {
 	Name    string                    // "Name"
 	Address Address `json:"address"`  // "address.Street", "address.city"
+	Billing *Address                  // "Billing.Street", "Billing.city"
+	Source  any                       // holding an Address or a *Address: "Source.Street", "Source.city"
 	Extra   map[string]any            // "Extra.<key>", "Extra.<key>.<nested key>"
 }
 ```
 
 ### How values are walked
 
-- **Nested structs and maps** are walked field by field, at any depth. Options apply to the fields inside them, not to
-  the struct or map itself: allowing or hiding `"Address"` does nothing, use `"Address.Street"`.
-- **Everything else** is a single value: scalars, slices, pointers (including pointers to structs) and `time.Time`. It
-  is redacted as a whole, or logged in full when allowed. Allowing a `*Address` or a `[]Address` field therefore logs
-  all of its content unredacted.
+- **Nested structs and maps** are walked field by field, at any depth. So are **pointers** to them, with any number of
+  indirections, and **interfaces** holding a struct, a map or a pointer to one. This also applies to the values of a
+  map.
+- Options apply to the fields inside a walked struct or map, not to the struct or map itself: allowing `"Address"` or
+  giving it a redactor does nothing, use `"Address.Street"`. The exception is `WithHiddenField("Address")`, which
+  removes the whole object.
+- **Everything else** is a single value: scalars, `time.Time`, pointers to them (`*string`, `*time.Time`), nil pointers
+  and nil interfaces, errors held by a pointer or an interface, and slices and arrays, including `[]Address` and
+  `[]*Address`. It is redacted as a whole, or logged in full when allowed: a nil is then logged as `null`, an error as
+  its message, and a `[]Address` with all of its content unredacted.
+- A struct with no exported fields is logged as an empty object, `time.Time` being the only exception. This includes
+  types that only make sense through their methods, such as `*big.Int`.
+- A pointer or a map that leads back to itself is walked once. The field that would start it again is left out.
 - **Unexported fields** and fields tagged `redact:"-"` are skipped.
 - A field is logged when an option names it or it has a `redact` tag, even an empty one. Every other field is left out,
   unless `WithUndocumentedFields(true)` is set. Map keys have no tags, so an option must name them. A nested struct or
   map whose fields are all left out is logged as an empty object.
 - Only the name part of the `redact` tag is used. The `allow`, `redactor` and `omitempty` parts are ignored here.
 - Map keys must be strings.
+
+> **Behaviour change.** Pointers to structs and maps, and interfaces holding them, used to be single values:
+> `WithAllowFields("Billing")` on a `*Address` field logged the whole address unredacted, and
+> `WithRedactor("Billing", ...)` redacted it as one string. Both now do nothing, and every field of the address is
+> redacted until an option names it, as in `WithAllowFields("Billing.city")`. A nil pointer is still a single value.
 
 ## Redactors
 
