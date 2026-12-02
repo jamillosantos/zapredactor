@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -306,4 +307,123 @@ func Test_redactByReflection_Redact(t *testing.T) {
 		assert.Contains(t, logString, `"duration":10`)
 		assert.Contains(t, logString, `"error":"error"`)
 	})
+}
+
+// redactedJSON returns what the JSON encoder writes for the value alone, under the "data" key.
+func redactedJSON(t *testing.T, val any, opts ...ReflectionOption) string {
+	t.Helper()
+	buf, err := zapcore.NewJSONEncoder(zapcore.EncoderConfig{}).EncodeEntry(zapcore.Entry{}, []zap.Field{Redact("data", val, opts...)})
+	require.NoError(t, err)
+	return buf.String()
+}
+
+func Test_redactByReflection_pointersAndInterfaces(t *testing.T) {
+	type address struct{ Street, City string }
+	type node struct {
+		Name string
+		Next *node
+	}
+
+	addr := &address{Street: "street_value", City: "city_value"}
+	const walkedAddr = `{"Street":"[redacted]","City":"city_value"}`
+	str := "string_value"
+	date := time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	first, second := &node{Name: "first"}, &node{Name: "second"}
+	first.Next, second.Next = second, first
+	selfMap := map[string]any{"name": "name_value"}
+	selfMap["self"] = selfMap
+
+	allow := func(paths ...string) ReflectionOption { return WithAllowFields(paths...) }
+
+	// Every case also logs the undocumented fields.
+	tests := []struct {
+		name string
+		data any
+		opt  ReflectionOption
+		want string
+	}{
+		{"pointer to a struct", struct{ F *address }{addr}, allow("F.City"), `{"F":` + walkedAddr + `}`},
+		{"pointer to a pointer", struct{ F **address }{&addr}, allow("F.City"), `{"F":` + walkedAddr + `}`},
+		{"pointer to a map", struct{ F *map[string]string }{&map[string]string{"City": "city_value"}}, allow("F.City"), `{"F":{"City":"city_value"}}`},
+		{"allowed pointer to a struct", struct{ F *address }{addr}, allow("F"), `{"F":{"Street":"[redacted]","City":"[redacted]"}}`},
+		{"nil pointer", struct{ F *address }{}, allow(), `{"F":"[redacted]"}`},
+		{"allowed nil pointer", struct{ F *address }{}, allow("F"), `{"F":null}`},
+		{"interface holding a struct", struct{ F any }{*addr}, allow("F.City"), `{"F":` + walkedAddr + `}`},
+		{"interface holding a pointer", struct{ F any }{addr}, allow("F.City"), `{"F":` + walkedAddr + `}`},
+		{"interface holding a scalar", struct{ Allowed, Redacted any }{"scalar_value", "scalar_value"}, allow("Allowed"), `{"Allowed":"scalar_value","Redacted":"[redacted]"}`},
+		{"nil interface", struct{ Allowed, Redacted any }{}, allow("Allowed"), `{"Allowed":null,"Redacted":"[redacted]"}`},
+		{"interface holding an error", struct{ F error }{errors.New("error_value")}, allow("F"), `{"F":"error_value"}`},
+		{"pointer as a map value", map[string]*address{"k": addr}, allow("k.City"), `{"k":` + walkedAddr + `}`},
+		{"nil pointer as a map value", map[string]*address{"k": nil}, allow("k"), `{"k":null}`},
+		{"interface as a map value", map[string]any{"k": addr}, allow("k.City"), `{"k":` + walkedAddr + `}`},
+		{"self-referencing struct", first, allow(), `{"Name":"[redacted]","Next":{"Name":"[redacted]"}}`},
+		{"self-referencing map", selfMap, allow(), `{"name":"[redacted]"}`},
+		{"pointer to a string", struct{ Allowed, Nil, Redacted *string }{&str, nil, &str}, allow("Allowed", "Nil"), `{"Allowed":"string_value","Nil":null,"Redacted":"[redacted]"}`},
+		{"pointer to a time.Time", struct{ Allowed, Nil, Redacted *time.Time }{&date, nil, &date}, allow("Allowed", "Nil"), `{"Allowed":1609459200000000000,"Nil":null,"Redacted":"[redacted]"}`},
+		{"hidden pointer to a struct", struct {
+			Kept string
+			F    *address
+		}{"kept_value", addr}, WithHiddenField("F"), `{"Kept":"[redacted]"}`},
+		{"hidden struct", struct {
+			Kept string
+			F    address
+		}{"kept_value", *addr}, WithHiddenField("F"), `{"Kept":"[redacted]"}`},
+		{"hidden map", map[string]any{"kept": "kept_value", "k": map[string]any{"City": "city_value"}}, WithHiddenField("k"), `{"kept":"[redacted]"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := redactedJSON(t, tt.data, tt.opt, WithUndocumentedFields(true))
+			assert.JSONEq(t, `{"data":`+tt.want+`}`, got)
+		})
+	}
+}
+
+// The types below have the shapes protoc-gen-go generates: nested messages by pointer, and a oneof as an interface
+// field holding a pointer to a wrapper with no json tag.
+type testProtoAddress struct{ Street, City string }
+
+type testProtoCard struct {
+	HolderName string            `json:"holder_name,omitempty"`
+	FirstSix   string            `json:"first_six,omitempty"`
+	Billing    *testProtoAddress `json:"billing,omitempty"`
+}
+
+type isTestProtoSourceAttributes interface{ isTestProtoSourceAttributes() }
+
+type testProtoSourceCard struct{ Card *testProtoCard }
+
+func (*testProtoSourceCard) isTestProtoSourceAttributes() {}
+
+type testProtoSource struct {
+	state      int
+	ID         string `json:"id,omitempty"`
+	Attributes isTestProtoSourceAttributes
+}
+
+type testProtoEvent struct {
+	Source *testProtoSource `json:"source,omitempty"`
+}
+
+func Test_redactByReflection_protobufShapes(t *testing.T) {
+	event := testProtoEvent{Source: &testProtoSource{
+		state: 1,
+		ID:    "fs-1",
+		Attributes: &testProtoSourceCard{Card: &testProtoCard{
+			HolderName: "Joe",
+			FirstSix:   "411111",
+			Billing:    &testProtoAddress{Street: "Rua do Professor", City: "Natal"},
+		}},
+	}}
+
+	got := redactedJSON(t, &event,
+		WithAllowFields(
+			"source.id",
+			"source.Attributes.Card.first_six",
+			"source.Attributes.Card.billing.City",
+		),
+		WithUndocumentedFields(true),
+	)
+
+	assert.Equal(t, `{"data":{"source":{"id":"fs-1","Attributes":{"Card":{"holder_name":"[redacted]","first_six":"411111","billing":{"Street":"[redacted]","City":"Natal"}}}}}}`+"\n", got)
 }
